@@ -1,34 +1,27 @@
-# seed_demo.py
-# Заповнює базу даних ТЕСТОВИМИ (демонстраційними) даними, щоб одразу спробувати програму.
-# Запуск: uv run python seed_demo.py
-#
-# Що буде створено:
-#   1. Демонстраційні завдання з різних предметів (уже затверджені).
-#   2. Тестування з кодом DEMO-PLAY — порожнє, щоб самому пройти його в кабінеті учня.
-#   3. Тестування з кодом DEMO-DATA — із ЗГЕНЕРОВАНИМИ результатами 20 «учнів»,
-#      щоб подивитися діаграми в кабінеті дослідника.
-#
-# УВАГА: результати в DEMO-DATA вигадані програмою, це НЕ справжні дані експерименту.
-# Усі такі записи позначені «[ДЕМО]».
-
 import random
 
 import database
 from algorithm import (
+    ACTION_CHANGE_FORM,
+    ACTION_HINT,
     ALGORITHM_VERSION,
+    HINT_FORMS,
+    MODE_VERSIONS,
+    build_criteria_state,
+    build_student_state,
     calculate_progress,
-    calculate_progress_delta,
-    is_repeated_error,
-    select_hint_with_algorithm,
+    is_task_completed,
+    select_action,
+    select_priority_criterion,
 )
-from demo_tasks import DEMO_TASKS
+from demo_tasks import DEMO_POSTTEST_TASKS, DEMO_PRETEST_TASKS, DEMO_TASKS
 
 DEMO_MARK = "[ДЕМО]"
 NUMBER_OF_STUDENTS = 20
-MAX_ATTEMPTS = 3
+MAX_ATTEMPTS = 5
 
 
-def add_demo_experiment(code, title, mode, status, task_ids):
+def add_demo_experiment(code, title, mode, status, task_ids, pretest_task_ids, posttest_task_ids):
     return database.add_experiment({
         "code": code,
         "title": title,
@@ -40,32 +33,30 @@ def add_demo_experiment(code, title, mode, status, task_ids):
         "status": status,
         "model_name": "demo",
         "algorithm_version": ALGORITHM_VERSION,
-    }, task_ids)
+    }, task_ids, pretest_task_ids, posttest_task_ids)
 
 
-def make_criteria(scores, task):
-    # Список оцінок критеріїв у такому самому вигляді, як від мовної моделі
-    criteria = []
-    number = 0
-    for criterion in task["criteria"]:
-        criteria.append({"id": criterion["id"], "score": scores[number], "reason": DEMO_MARK})
-        number += 1
-    return criteria
+def random_error(task):
+    return random.choice(task["typical_errors"])["category"]
 
 
-def make_errors(task, progress):
-    # Якщо відповідь неповна — обираємо випадкову типову помилку завдання
-    if progress >= 100:
-        return []
-    error = random.choice(task["typical_errors"])
-    return [error["category"]]
+def make_evaluation(scores, errors, task):
+    evaluation = []
+    for number in range(len(scores)):
+        error = ""
+        if scores[number] < 1:
+            error = errors[number]
+        evaluation.append({"id": task["criteria"][number]["id"], "score": scores[number],
+                           "error": error, "reason": DEMO_MARK})
+    return evaluation
 
 
 def simulate_task(session_id, task, mode):
-    # Імітуємо, як «учень» розв'язує одне завдання
     scores = []
+    errors = []
     for criterion in task["criteria"]:
         scores.append(random.choice([0, 0.5, 0.5, 1]))
+        errors.append(random_error(task))
 
     history = []
     status = "max_attempts"
@@ -73,79 +64,76 @@ def simulate_task(session_id, task, mode):
     total_time = 0
 
     for attempt_number in range(1, MAX_ATTEMPTS + 1):
-        criteria = make_criteria(scores, task)
-        progress = calculate_progress(criteria)
-        errors = make_errors(task, progress)
+        answer = DEMO_MARK + " відповідь учня, спроба " + str(attempt_number)
+        student_state = build_student_state(answer, task["criteria"], make_evaluation(scores, errors, task),
+                                            history, MAX_ATTEMPTS)
+        criteria = student_state["criteria"]
+        progress = student_state["progress"]
+        completed = is_task_completed(criteria)
+        target = select_priority_criterion(criteria)
 
-        if attempt_number == 1:
-            progress_delta = None
-            previous_errors = []
-            previous_level = 0
-        else:
-            progress_delta = calculate_progress_delta(progress, history[-1]["progress"])
-            previous_errors = history[-1]["errors"]
-            previous_level = history[-1]["hint_level"]
-
-        repeated = is_repeated_error(errors, previous_errors)
-
-        if progress >= 100 or attempt_number == MAX_ATTEMPTS:
-            decision = {"hint_type": "none", "hint_level": 0, "target_criterion": "", "reason": DEMO_MARK}
-        elif mode == "adaptive":
-            decision = select_hint_with_algorithm({
-                "progress": progress,
-                "progress_delta": progress_delta,
-                "attempts": attempt_number,
-                "repeated_error": repeated,
-                "previous_level": previous_level,
-                "error_categories": errors,
-                "criteria": criteria,
-            })
-        else:
-            # Для демо «рішення мовної моделі» просто випадкове
-            decision = {"hint_type": "clarification", "hint_level": random.randint(1, 4),
-                        "target_criterion": criteria[0]["id"], "reason": DEMO_MARK + " імітація LLM"}
+        decision = {"action": None, "hint_type": "none", "hint_level": 0, "hint_form": "",
+                    "target_criterion": "", "reason": DEMO_MARK}
+        if not completed and attempt_number < MAX_ATTEMPTS:
+            if mode == "improved":
+                decision = select_action(student_state)
+            else:
+                decision = {"action": random.choice([0, 1, 1, 1, 2, 3]), "hint_type": "method",
+                            "hint_level": random.randint(1, 4), "hint_form": random.choice(list(HINT_FORMS)),
+                            "target_criterion": target["id"], "reason": DEMO_MARK + " імітація LLM"}
 
         hint_text = ""
-        if decision["hint_level"] > 0:
+        if decision["action"] in [ACTION_HINT, ACTION_CHANGE_FORM]:
             total_hints += 1
             hint_text = DEMO_MARK + " Підказка типу " + decision["hint_type"] + ", рівень L" + str(decision["hint_level"])
 
         response_time = random.randint(20, 120)
         total_time += response_time
 
-        is_correct = 0
-        if progress >= 100:
-            is_correct = 1
+        error_categories = []
+        for criterion in criteria:
+            if criterion["error"] != "" and criterion["error"] not in error_categories:
+                error_categories.append(criterion["error"])
 
         database.add_attempt({
             "session_id": session_id,
             "task_id": task["id"],
             "attempt_number": attempt_number,
-            "answer": DEMO_MARK + " відповідь учня, спроба " + str(attempt_number),
+            "answer": answer,
             "criteria": criteria,
-            "error_categories": errors,
+            "error_categories": error_categories,
             "progress": progress,
-            "progress_delta": progress_delta,
-            "repeated_error": int(repeated),
+            "progress_delta": student_state["progress_delta"],
+            "repeated_error": int(target["repeat_count"] > 0),
+            "target_criterion": decision["target_criterion"],
+            "action": decision["action"],
+            "hint_form": decision["hint_form"],
+            "detail_requested": False,
             "hint_type": decision["hint_type"],
             "hint_level": decision["hint_level"],
             "hint_text": hint_text,
             "decision_reason": decision["reason"],
-            "is_correct": is_correct,
+            "is_correct": int(completed),
             "response_time_seconds": response_time,
             "llm_time_seconds": round(random.uniform(1, 4), 2),
         })
-        history.append({"progress": progress, "errors": errors, "hint_level": decision["hint_level"]})
+        history.append({
+            "answer": answer, "progress": progress, "criteria": criteria,
+            "target_criterion": decision["target_criterion"], "action": decision["action"],
+            "hint_type": decision["hint_type"], "hint_level": decision["hint_level"],
+            "hint_form": decision["hint_form"], "hint_text": hint_text,
+        })
 
-        if is_correct == 1:
+        if completed:
             status = "solved"
             break
 
-        # Після підказки кожен невиконаний критерій може покращитися
-        chance = 0.3 + 0.1 * decision["hint_level"]
+        chance = 0.4
         for number in range(len(scores)):
             if scores[number] < 1 and random.random() < chance:
                 scores[number] += 0.5
+            elif random.random() < 0.2:
+                errors[number] = random_error(task)
 
     database.add_task_result({
         "session_id": session_id,
@@ -158,6 +146,26 @@ def simulate_task(session_id, task, mode):
     })
 
 
+def simulate_test(session_id, task, stage, choices):
+    scores = []
+    errors = []
+    for criterion in task["criteria"]:
+        scores.append(random.choice(choices))
+        errors.append(random_error(task))
+    criteria = build_criteria_state(task["criteria"], make_evaluation(scores, errors, task), None)
+
+    database.add_test_result({
+        "session_id": session_id,
+        "task_id": task["id"],
+        "stage": stage,
+        "status": "answered",
+        "answer": DEMO_MARK + " відповідь учня",
+        "criteria": criteria,
+        "progress": calculate_progress(criteria),
+        "response_time_seconds": random.randint(20, 120),
+    })
+
+
 def main():
     database.create_tables()
 
@@ -165,38 +173,47 @@ def main():
         print("Тестові дані вже є в базі. Щоб створити їх заново, видаліть файл adaptive_learning.db")
         return
 
-    # Однакові «випадкові» дані при кожному запуску
     random.seed(42)
 
-    # 1. Завдання
     task_ids = []
     for task in DEMO_TASKS:
         task_ids.append(database.add_task(task))
+    pretest_task_ids = []
+    for task in DEMO_PRETEST_TASKS:
+        pretest_task_ids.append(database.add_task(task))
+    posttest_task_ids = []
+    for task in DEMO_POSTTEST_TASKS:
+        posttest_task_ids.append(database.add_task(task))
 
-    # 2. Тестування, яке можна пройти самому
-    add_demo_experiment("DEMO-PLAY", DEMO_MARK + " Спробуйте самі", "random", "active", task_ids)
+    add_demo_experiment("DEMO-PLAY", DEMO_MARK + " Спробуйте самі", "random_ac", "active",
+                        task_ids, pretest_task_ids, posttest_task_ids)
 
-    # 3. Тестування зі згенерованими результатами
-    experiment_id = add_demo_experiment("DEMO-DATA", DEMO_MARK + " Згенеровані результати", "random", "closed", task_ids)
+    experiment_id = add_demo_experiment("DEMO-DATA", DEMO_MARK + " Згенеровані результати", "random_ac", "closed",
+                                        task_ids, pretest_task_ids, posttest_task_ids)
     tasks = database.get_experiment_tasks(experiment_id)
+    pretest_tasks = database.get_experiment_tasks(experiment_id, "pretest")
+    posttest_tasks = database.get_experiment_tasks(experiment_id, "posttest")
 
     for number in range(1, NUMBER_OF_STUDENTS + 1):
-        # Режими по черзі, щоб групи були однакові
         if number % 2 == 0:
             mode = "prompt"
         else:
-            mode = "adaptive"
+            mode = "improved"
 
         participant_code = "DEMO-P" + str(number).zfill(2)
-        session_id = database.add_session(participant_code, experiment_id, mode)
+        session_id = database.add_session(participant_code, experiment_id, mode, MODE_VERSIONS[mode])
 
+        for task in pretest_tasks:
+            simulate_test(session_id, task, "pretest", [0, 0, 0.5, 1])
         for task in tasks:
             simulate_task(session_id, task, mode)
+        for task in posttest_tasks:
+            simulate_test(session_id, task, "posttest", [0, 0.5, 1, 1])
 
         database.finish_session(session_id)
 
     print("Готово! Створено:")
-    print("  - завдань:", len(task_ids))
+    print("  - завдань:", len(task_ids) + len(pretest_task_ids) + len(posttest_task_ids))
     print("  - тестування DEMO-PLAY (введіть цей код у кабінеті учня)")
     print("  - тестування DEMO-DATA з результатами", NUMBER_OF_STUDENTS, "демо-учнів (кабінет дослідника)")
 

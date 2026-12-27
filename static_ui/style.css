@@ -1,0 +1,165 @@
+/* style.css — оформлення застосунку.
+   Класи .st-key-... створює сам Streamlit із параметра key у st.container(key=...). */
+
+/* ---------- Загальне ---------- */
+
+.stMainBlockContainer {
+    max-width: 820px;
+    padding-top: 4rem;
+}
+
+/* Дослідникові потрібні широкі таблиці й діаграми */
+.stMainBlockContainer:has(.st-key-researcher_page) {
+    max-width: 1200px;
+}
+
+.stMainBlockContainer h1 {
+    font-size: 1.9rem;
+    letter-spacing: -0.02em;
+}
+
+.stMainBlockContainer h2 {
+    font-size: 1.4rem;
+}
+
+.stMainBlockContainer h3 {
+    font-size: 1.2rem;
+}
+
+.stButton button,
+.stFormSubmitButton button,
+.stDownloadButton button {
+    border-radius: 10px;
+    min-height: 44px;
+}
+
+[data-testid="stMetric"] {
+    background: #ffffff;
+    border: 1px solid #d5dfdc;
+    border-radius: 12px;
+    padding: 12px 16px;
+}
+
+/* ---------- Картки: вхід і завдання ---------- */
+
+.st-key-login_card,
+.st-key-start_card,
+.st-key-task_card {
+    background: #ffffff;
+    border: 1px solid #d5dfdc;
+    border-radius: 16px;
+    padding: 24px;
+}
+
+.st-key-login_card,
+.st-key-start_card {
+    max-width: 460px;
+    margin: 0 auto;
+}
+
+/* Форма всередині картки не потребує власної рамки */
+.st-key-login_card [data-testid="stForm"],
+.st-key-start_card [data-testid="stForm"] {
+    border: none;
+    padding: 0;
+}
+
+/* Поле для коду тестування: великі літери з проміжками */
+.st-key-start_code input {
+    font-size: 1.3rem;
+    font-weight: 600;
+    letter-spacing: 0.12em;
+    text-align: center;
+    text-transform: uppercase;
+}
+
+.st-key-start_code input::placeholder {
+    font-weight: 400;
+}
+
+/* Умова завдання */
+.st-key-task_card p {
+    font-size: 1.08rem;
+    line-height: 1.6;
+}
+
+/* Довгі слова та формули не повинні розсувати сторінку */
+.st-key-task_card,
+.st-key-attempts {
+    overflow-wrap: anywhere;
+}
+
+/* ---------- Діалог: відповіді учня та підказки ---------- */
+
+[class*="st-key-bubble_"],
+[class*="st-key-hint_"] {
+    border-radius: 16px;
+    gap: 0.35rem;
+    padding: 14px 18px;
+}
+
+/* Відповідь учня — праворуч */
+[class*="st-key-bubble_"] {
+    align-self: flex-end;
+    background: #dcebe8;
+    border-bottom-right-radius: 4px;
+    margin-left: auto;
+    max-width: 75%;
+    width: fit-content;
+}
+
+/* Підказка — ліворуч, помітніша за решту */
+[class*="st-key-hint_"] {
+    background: #ffffff;
+    border: 2px solid #0f766e;
+    border-bottom-left-radius: 4px;
+    max-width: 92%;
+}
+
+[class*="st-key-hint_"] p {
+    font-size: 1.05rem;
+    line-height: 1.55;
+}
+
+/* ---------- Телефони ---------- */
+
+@media (max-width: 640px) {
+    .stMainBlockContainer {
+        padding: 3.5rem 1rem 3rem;
+    }
+
+    .stMainBlockContainer h1 {
+        font-size: 1.4rem;
+        padding: 0.25rem 0;
+    }
+
+    .stMainBlockContainer h2 {
+        font-size: 1.15rem;
+        padding: 0.25rem 0;
+    }
+
+    .st-key-login_card,
+    .st-key-start_card,
+    .st-key-task_card {
+        padding: 16px;
+        border-radius: 12px;
+    }
+
+    /* Шрифт від 16px: інакше iPhone збільшує сторінку під час введення */
+    .stMainBlockContainer input,
+    .stMainBlockContainer textarea {
+        font-size: 16px;
+    }
+
+    .st-key-start_code input {
+        font-size: 1.2rem;
+    }
+
+    /* Великі кнопки на всю ширину, щоб легко влучити пальцем */
+    .st-key-student_page .stButton button,
+    .st-key-student_page .stFormSubmitButton button,
+    .st-key-login_card .stFormSubmitButton button {
+        width: 100%;
+        min-height: 48px;
+    }
+}

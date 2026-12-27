@@ -1,7 +1,3 @@
-# student.py
-# Кабінет учня: введення коду тестування, виконання завдань, отримання підказок.
-# Поточна сесія зберігається в st.session_state, результати — у базі даних.
-
 import random
 import time
 
@@ -9,16 +5,38 @@ import streamlit as st
 
 import database
 from algorithm import (
+    ACTION_CHANGE_FORM,
+    ACTION_CONTINUE,
+    ACTION_HINT,
+    ACTION_TEACHER,
+    MAX_HINT_LEVEL,
+    MODE_VERSIONS,
+    build_criteria_state,
+    build_student_state,
     calculate_progress,
-    calculate_progress_delta,
-    is_repeated_error,
+    is_task_completed,
+    select_action,
     select_hint_with_algorithm,
+    select_priority_criterion,
 )
 from llm import evaluate_answer, generate_hint, select_hint_with_llm
+from ui import run_script
+
+RANDOM_MODES = {
+    "random_ac": ["prompt", "improved"],
+    "random": ["prompt", "adaptive"],
+}
+
+
+ANSWER_PLACEHOLDER = (
+    "Поясніть свої міркування:\n"
+    "1. Що я роблю спочатку і чому?\n"
+    "2. Які кроки виконую далі?\n"
+    "3. Яка відповідь і як я її перевірив(-ла)?"
+)
 
 
 def generate_participant_code():
-    # Випадковий ідентифікатор учасника, наприклад P-7KX2QM
     symbols = "ABCDEFGHJKLMNPQRSTUVWXYZ23456789"
     code = "P-"
     for i in range(6):
@@ -27,25 +45,20 @@ def generate_participant_code():
 
 
 def assign_mode(experiment):
-    # Призначаємо експериментальний режим новій сесії
-    if experiment["mode"] != "random":
+    if experiment["mode"] not in RANDOM_MODES:
         return experiment["mode"]
 
-    # Випадковий розподіл блоками по 2 учасники:
-    # перший у блоці отримує випадковий режим, другий — протилежний.
-    # Так кількість учнів у двох групах завжди майже однакова.
+    pair = RANDOM_MODES[experiment["mode"]]
     modes = database.get_session_modes(experiment["id"])
 
     if len(modes) % 2 == 0:
-        return random.choice(["prompt", "adaptive"])
-
-    if modes[-1] == "prompt":
-        return "adaptive"
-    return "prompt"
+        return random.choice(pair)
+    if modes[-1] == pair[0]:
+        return pair[1]
+    return pair[0]
 
 
 def start_session(code):
-    # Повертає текст помилки або "" якщо все добре
     experiment = database.get_experiment_by_code(code)
 
     if experiment is None:
@@ -59,33 +72,37 @@ def start_session(code):
 
     participant_code = generate_participant_code()
     mode = assign_mode(experiment)
-    session_id = database.add_session(participant_code, experiment["id"], mode)
+    session_id = database.add_session(participant_code, experiment["id"], mode, MODE_VERSIONS[mode])
 
     st.session_state["session_id"] = session_id
     st.session_state["participant_code"] = participant_code
     st.session_state["experiment"] = experiment
     st.session_state["mode"] = mode
     st.session_state["tasks"] = tasks
+    for stage in ["pretest", "posttest"]:
+        st.session_state[stage + "_tasks"] = database.get_experiment_tasks(experiment["id"], stage)
+        st.session_state[stage + "_index"] = 0
+        st.session_state[stage + "_started"] = False
     st.session_state["task_index"] = 0
     start_new_task()
     return ""
 
 
 def start_new_task():
-    # Підготовка до нового завдання: очищаємо історію спроб
     st.session_state["history"] = []
+    st.session_state["teacher_called"] = False
+    st.session_state["last_attempt_id"] = None
     st.session_state["task_start_time"] = time.time()
     st.session_state["attempt_start_time"] = time.time()
 
 
 def finish_current_task(status):
-    # status: "solved", "max_attempts" або "skipped"
     history = st.session_state["history"]
     task = st.session_state["tasks"][st.session_state["task_index"]]
 
     total_hints = 0
     for item in history:
-        if item["hint_level"] > 0:
+        if item["hint_text"] != "":
             total_hints += 1
 
     final_progress = 0
@@ -102,24 +119,30 @@ def finish_current_task(status):
         "duration_seconds": time.time() - st.session_state["task_start_time"],
     })
 
+    st.session_state["student_message_type"] = "info"
     if status == "solved":
         st.session_state["student_message"] = "Правильно! Завдання виконано."
+        st.session_state["student_message_type"] = "success"
     elif status == "max_attempts":
         st.session_state["student_message"] = "Спроби для цього завдання закінчилися. Переходимо далі."
+    elif status == "teacher":
+        st.session_state["student_message"] = (
+            "Із завданням «" + task["title"] + "» краще допоможе вчитель. "
+            "Зверніться до нього і назвіть свій ідентифікатор."
+        )
+        st.session_state["student_message_type"] = "warning"
     else:
         st.session_state["student_message"] = "Завдання пропущено."
 
     st.session_state["task_index"] += 1
     start_new_task()
 
-    # Якщо завдання закінчилися — завершуємо сесію
-    if st.session_state["task_index"] >= len(st.session_state["tasks"]):
+    if (st.session_state["task_index"] >= len(st.session_state["tasks"])
+            and len(st.session_state["posttest_tasks"]) == 0):
         database.finish_session(st.session_state["session_id"])
 
 
-def check_answer(task, answer):
-    # Перевіряє відповідь, обирає підказку і зберігає спробу.
-    # Повертає True, якщо спробу збережено.
+def check_answer(task, answer, detail_requested):
     experiment = st.session_state["experiment"]
     mode = st.session_state["mode"]
     history = st.session_state["history"]
@@ -128,75 +151,56 @@ def check_answer(task, answer):
     llm_start = time.time()
 
     try:
-        # 1. Мовна модель оцінює кожен критерій
         evaluation = evaluate_answer(task, answer)
         error_categories = evaluation["error_categories"]
 
-        # 2. Обчислюємо прогрес і його динаміку
-        progress = calculate_progress(evaluation["criteria"])
+        student_state = build_student_state(
+            answer, task["criteria"], evaluation["criteria"], history,
+            experiment["max_attempts"], detail_requested,
+        )
+        criteria = student_state["criteria"]
+        progress = student_state["progress"]
+        completed = is_task_completed(criteria)
 
-        if attempt_number == 1:
-            progress_delta = None
-            previous_errors = []
-            previous_level = 0
-        else:
-            last = history[-1]
-            progress_delta = calculate_progress_delta(progress, last["progress"])
-            previous_errors = last["error_categories"]
-            previous_level = last["hint_level"]
+        is_last_attempt = attempt_number >= experiment["max_attempts"]
+        decision = {"action": None, "hint_type": "none", "hint_level": 0, "hint_form": "",
+                    "target_criterion": "", "reason": "Відповідь правильна"}
 
-        # 3. Формалізований стан учня (однаковий для обох режимів)
-        student_state = {
-            "answer": answer,
-            "attempts": attempt_number,
-            "max_attempts": experiment["max_attempts"],
-            "progress": progress,
-            "progress_delta": progress_delta,
-            "criteria": evaluation["criteria"],
-            "error_categories": error_categories,
-            "previous_errors": previous_errors,
-            "repeated_error": is_repeated_error(error_categories, previous_errors),
-            "previous_level": previous_level,
-            "history": history,
-        }
+        if not completed:
+            decision["reason"] = "Спроби вичерпано"
+            if mode == "adaptive":
+                initial_decision = select_hint_with_algorithm(student_state)
+                if not is_last_attempt or initial_decision["action"] == ACTION_TEACHER:
+                    decision = initial_decision
+            elif not is_last_attempt:
+                if mode == "improved":
+                    decision = select_action(student_state)
+                else:
+                    decision = select_hint_with_llm(student_state)
 
-        # 4. Вибір допомоги
-        if progress >= 100:
-            decision = {"hint_type": "none", "hint_level": 0, "target_criterion": "",
-                        "reason": "Відповідь правильна"}
-            hint_text = ""
-        elif attempt_number >= experiment["max_attempts"]:
-            # Остання спроба — підказка вже не знадобиться
-            decision = {"hint_type": "none", "hint_level": 0, "target_criterion": "",
-                        "reason": "Спроби вичерпано"}
-            hint_text = ""
-        else:
-            # ЄДИНА відмінність між експериментальними режимами
-            if mode == "prompt":
-                decision = select_hint_with_llm(student_state)
-            elif mode == "adaptive":
-                decision = select_hint_with_algorithm(student_state)
-
-            # Текст підказки пише та сама функція в обох режимах
+        hint_text = ""
+        if decision["action"] in [ACTION_HINT, ACTION_CHANGE_FORM]:
             hint_text = generate_hint(task, student_state, decision)
 
         llm_time = time.time() - llm_start
 
-        # 5. Зберігаємо спробу в базу даних
-        is_correct = 0
-        if progress >= 100:
-            is_correct = 1
+        is_correct = int(completed)
+        repeated_error = int(select_priority_criterion(criteria)["repeat_count"] > 0)
 
-        database.add_attempt({
+        attempt_id = database.add_attempt({
             "session_id": st.session_state["session_id"],
             "task_id": task["id"],
             "attempt_number": attempt_number,
             "answer": answer,
-            "criteria": evaluation["criteria"],
+            "criteria": criteria,
             "error_categories": error_categories,
             "progress": progress,
-            "progress_delta": progress_delta,
-            "repeated_error": int(student_state["repeated_error"]),
+            "progress_delta": student_state["progress_delta"],
+            "repeated_error": repeated_error,
+            "target_criterion": decision["target_criterion"],
+            "action": decision["action"],
+            "hint_form": decision["hint_form"],
+            "detail_requested": detail_requested,
             "hint_type": decision["hint_type"],
             "hint_level": decision["hint_level"],
             "hint_text": hint_text,
@@ -206,7 +210,6 @@ def check_answer(task, answer):
             "llm_time_seconds": llm_time,
         })
     except Exception as error:
-        # Технічна помилка: спробу НЕ зараховуємо, прогрес не змінюємо
         st.error("Не вдалося перевірити відповідь через технічну помилку. Спробуйте ще раз.")
         st.caption(str(error))
         return False
@@ -214,25 +217,121 @@ def check_answer(task, answer):
     history.append({
         "answer": answer,
         "progress": progress,
+        "criteria": criteria,
         "error_categories": error_categories,
+        "target_criterion": decision["target_criterion"],
+        "action": decision["action"],
+        "hint_form": decision["hint_form"],
         "hint_type": decision["hint_type"],
         "hint_level": decision["hint_level"],
         "hint_text": hint_text,
     })
+    st.session_state["last_attempt_id"] = attempt_id
     st.session_state["attempt_start_time"] = time.time()
 
     if is_correct == 1:
         finish_current_task("solved")
-    elif attempt_number >= experiment["max_attempts"]:
+    elif decision["hint_type"] == "teacher":
+        finish_current_task("teacher")
+    elif is_last_attempt:
         finish_current_task("max_attempts")
 
     return True
 
 
-def show_start_screen():
-    code = st.text_input("Код тестування", placeholder="Наприклад: ABC-8K42")
+TEST_TITLES = {"pretest": "Вхідний тест", "posttest": "Підсумковий тест"}
 
-    if st.button("Розпочати тестування"):
+
+def save_test_answer(stage, task, answer):
+    response_time = time.time() - st.session_state["attempt_start_time"]
+    is_last = st.session_state[stage + "_index"] + 1 >= len(st.session_state[stage + "_tasks"])
+
+    try:
+        if answer == "":
+            status = "skipped"
+            criteria = []
+            progress = 0
+        else:
+            status = "answered"
+            evaluation = evaluate_answer(task, answer)
+            criteria = build_criteria_state(task["criteria"], evaluation["criteria"], None)
+            progress = calculate_progress(criteria)
+
+        database.add_test_result({
+            "session_id": st.session_state["session_id"],
+            "task_id": task["id"],
+            "stage": stage,
+            "status": status,
+            "answer": answer,
+            "criteria": criteria,
+            "progress": progress,
+            "response_time_seconds": response_time,
+        })
+        if stage == "posttest" and is_last:
+            database.finish_session(st.session_state["session_id"])
+    except Exception as error:
+        st.error("Не вдалося зберегти відповідь через технічну помилку. Спробуйте ще раз.")
+        st.caption(str(error))
+        return False
+
+    st.session_state[stage + "_index"] += 1
+    if stage == "pretest" and is_last:
+        start_new_task()
+    st.session_state["attempt_start_time"] = time.time()
+    return True
+
+
+def show_test_screen(stage):
+    tasks = st.session_state[stage + "_tasks"]
+    index = st.session_state[stage + "_index"]
+    title = TEST_TITLES[stage]
+
+    if not st.session_state[stage + "_started"]:
+        with st.container(key="task_card"):
+            st.subheader(title)
+            st.write("Завдань: " + str(len(tasks)) + ". Працюйте самостійно: підказок не буде, "
+                     "а на кожне завдання можна дати лише одну відповідь. Результат не впливає на оцінки.")
+        if st.button("Почати тест", key=stage + "_start", type="primary", width="stretch"):
+            st.session_state[stage + "_started"] = True
+            st.session_state["attempt_start_time"] = time.time()
+            st.rerun()
+        return
+
+    task = tasks[index]
+    st.progress(index / len(tasks), text=title + ": завдання " + str(index + 1) + " з " + str(len(tasks)))
+    with st.container(key="task_card"):
+        st.caption("Предмет: " + task["subject"])
+        st.subheader(task["title"])
+        st.write(task["question"])
+
+    answer = st.text_area("Ваше розв'язання", placeholder=ANSWER_PLACEHOLDER, height=150, key=stage + "_answer_" + str(index))
+    column1, column2 = st.columns(2)
+    saved = False
+
+    if column1.button("Надіслати відповідь", key=stage + "_send", type="primary", width="stretch"):
+        if answer.strip() == "":
+            st.warning("Відповідь порожня. Напишіть свою відповідь.")
+        else:
+            with st.spinner("Зберігаємо відповідь..."):
+                saved = save_test_answer(stage, task, answer.strip())
+
+    if column2.button("Пропустити завдання", key=stage + "_skip", width="stretch"):
+        saved = save_test_answer(stage, task, "")
+
+    if saved:
+        st.rerun()
+
+
+def show_start_screen():
+    with st.container(key="start_card"):
+        with st.form("start_form", border=False):
+            code = st.text_input("Код тестування", placeholder="ABC-8K42", key="start_code")
+            submitted = st.form_submit_button("Розпочати тестування", type="primary", width="stretch")
+        st.caption("Код дає вчитель. Не вводьте своє ім'я чи інші особисті дані.")
+
+        if not submitted:
+            return
+
         code = code.strip().upper()
         if code == "":
             st.warning("Введіть код тестування.")
@@ -250,6 +349,37 @@ def show_start_screen():
             st.rerun()
 
 
+FORM_LABELS = {
+    "rule": "Правило",
+    "example": "Приклад",
+    "analogy": "Аналогія",
+    "questions": "Навідні запитання",
+}
+
+
+def show_attempt(number, item):
+    with st.container(key="attempt_" + str(number)):
+        with st.container(key="bubble_" + str(number)):
+            st.caption("Ваша відповідь · спроба " + str(number))
+            st.write(item["answer"].replace("*", "\\*").replace("\n", "  \n"))
+
+        if item["hint_text"] != "":
+            with st.container(key="hint_" + str(number)):
+                title = "Підказка"
+                if item["action"] == ACTION_CHANGE_FORM:
+                    title = "Пояснення в іншій формі"
+                labels = ":green-badge[Рівень " + str(item["hint_level"]) + " із " + str(MAX_HINT_LEVEL) + "]"
+                if item["hint_form"] in FORM_LABELS:
+                    labels += " :gray-badge[" + FORM_LABELS[item["hint_form"]] + "]"
+                st.markdown(":material/lightbulb: **" + title + "** " + labels)
+                st.write(item["hint_text"])
+        elif item["action"] == ACTION_CONTINUE:
+            st.success("Є прогрес! Спробуйте продовжити самостійно.")
+        elif item["action"] == ACTION_TEACHER:
+            st.warning("Радимо звернутися до вчителя: натисніть «Покликати вчителя». "
+                       "Якщо хочете, можете спробувати ще раз самостійно.")
+
+
 def show_task_screen():
     tasks = st.session_state["tasks"]
     index = st.session_state["task_index"]
@@ -258,37 +388,47 @@ def show_task_screen():
     max_attempts = st.session_state["experiment"]["max_attempts"]
 
     st.progress(index / len(tasks), text="Завдання " + str(index + 1) + " з " + str(len(tasks)))
-    st.subheader("Предмет: " + task["subject"])
-    st.markdown("**Завдання " + str(index + 1) + ". " + task["title"] + "**")
-    st.write(task["question"])
+    with st.container(key="task_card"):
+        st.caption("Предмет: " + task["subject"])
+        st.subheader(task["title"])
+        st.write(task["question"])
 
-    # Історія попередніх спроб і підказок
-    number = 1
-    for item in history:
-        with st.container(border=True):
-            st.write("Спроба " + str(number) + ": " + item["answer"])
-            if item["hint_text"] != "":
-                st.info("Підказка: " + item["hint_text"])
-        number += 1
+    if len(history) > 0:
+        with st.container(key="attempts"):
+            for index_in_history in range(len(history)):
+                show_attempt(index_in_history + 1, history[index_in_history])
 
     st.caption("Залишилось спроб: " + str(max_attempts - len(history)))
 
-    # Ключ залежить від номера спроби, тому поле очищується після кожної спроби
-    answer = st.text_area("Ваша відповідь", key="answer_" + str(index) + "_" + str(len(history)))
+    answer = st.text_area("Ваше розв'язання", placeholder=ANSWER_PLACEHOLDER, height=150, key="answer_" + str(index) + "_" + str(len(history)))
+
+    detail_requested = False
+    if len(history) > 0 and history[-1]["hint_text"] != "":
+        detail_requested = st.checkbox("Підказка була надто загальною, потрібно конкретніше",
+                                       key="detail_" + str(index) + "_" + str(len(history)))
 
     column1, column2 = st.columns(2)
     saved = False
 
-    if column1.button("Перевірити відповідь"):
+    if column1.button("Перевірити відповідь", type="primary", width="stretch"):
         if answer.strip() == "":
             st.warning("Відповідь порожня. Напишіть свою відповідь.")
         else:
             with st.spinner("Перевіряємо відповідь..."):
-                saved = check_answer(task, answer.strip())
+                saved = check_answer(task, answer.strip(), detail_requested)
 
-    if column2.button("Пропустити завдання"):
+    if column2.button("Пропустити завдання", width="stretch"):
         finish_current_task("skipped")
         saved = True
+
+    if st.session_state["teacher_called"]:
+        st.info("Вчителя повідомлено. Назвіть йому свій ідентифікатор. "
+                "Поки чекаєте, можна спробувати ще раз або пропустити завдання.")
+    elif st.button("Покликати вчителя", width="stretch"):
+        database.add_teacher_request(st.session_state["session_id"], task["id"],
+                                     st.session_state["last_attempt_id"])
+        st.session_state["teacher_called"] = True
+        st.rerun()
 
     if saved:
         st.rerun()
@@ -298,23 +438,44 @@ def show_student_page():
     st.header("Кабінет учня")
 
     if "session_id" not in st.session_state:
-        st.caption("Не вводьте своє ім'я чи інші особисті дані.")
         show_start_screen()
+        run_script("start")
         return
 
     st.info("Ваш ідентифікатор учасника: **" + st.session_state["participant_code"] + "** — збережіть його для анкет.")
 
     if "student_message" in st.session_state:
-        st.success(st.session_state.pop("student_message"))
+        message = st.session_state.pop("student_message")
+        message_type = st.session_state.pop("student_message_type")
+        if message_type == "success":
+            st.success(message)
+        elif message_type == "warning":
+            st.warning(message)
+        else:
+            st.info(message)
 
-    if st.session_state["task_index"] >= len(st.session_state["tasks"]):
+    if st.session_state["pretest_index"] < len(st.session_state["pretest_tasks"]):
+        show_test_screen("pretest")
+        run_script("pretest", st.session_state["pretest_index"] + int(st.session_state["pretest_started"]))
+        return
+
+    training_finished = st.session_state["task_index"] >= len(st.session_state["tasks"])
+    if training_finished and st.session_state["posttest_index"] < len(st.session_state["posttest_tasks"]):
+        show_test_screen("posttest")
+        run_script("posttest", st.session_state["posttest_index"] + int(st.session_state["posttest_started"]))
+        return
+
+    if training_finished:
+        run_script("finished")
         st.success("Тестування завершено. Дякуємо за участь!")
-        if st.button("Почати нове тестування"):
-            # Видаляємо дані поточної сесії
+        if st.button("Почати нове тестування", width="stretch"):
             for key in ["session_id", "participant_code", "experiment", "mode", "tasks",
-                        "task_index", "history", "task_start_time", "attempt_start_time"]:
+                        "pretest_tasks", "pretest_index", "pretest_started",
+                        "posttest_tasks", "posttest_index", "posttest_started",
+                        "teacher_called", "last_attempt_id", "task_index", "history", "task_start_time", "attempt_start_time"]:
                 del st.session_state[key]
             st.rerun()
         return
 
     show_task_screen()
+    run_script("task", st.session_state["task_index"], len(st.session_state["history"]))
